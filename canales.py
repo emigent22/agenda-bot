@@ -16,7 +16,8 @@ CANALES = {
     "Paramount+": "Paramount+", "Amazon Prime Video": "Prime Video", "Netflix": "Netflix",
     "DAZN": "DAZN", "Fanatiz": "Fanatiz", "TV Pública": "Televisión Pública (Argentina)",
     "DeporTV": "DeporTV", "Telefe": "Telefe", "YouTube": "YouTube", "Apple TV": "Apple TV",
-    "HBO Max": "HBO Max",
+    "HBO Max": "HBO Max", "DSports Fight": "DSports", "UFC Fight Pass": "UFC Fight Pass",
+    "DAZN F1": "DAZN", "NBA TV": "NBA TV", "MLS Season Pass": "MLS Season Pass",
 }
 PATRON = re.compile(
     r"(?<!\w)(" + "|".join(re.escape(n) for n in sorted(CANALES, key=len, reverse=True)) + r")(?![\w+])",
