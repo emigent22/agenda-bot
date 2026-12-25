@@ -7,6 +7,8 @@ import urllib.request
 
 from PIL import Image, ImageDraw, ImageFont
 
+from canales import archivo_propio, separar, url_wikipedia
+
 CARPETA = os.path.dirname(os.path.abspath(__file__))
 FONDOS = [  # (palabra que identifica al torneo, archivo). El orden importa.
     ("primera nacional", "primera_nacional"), ("primera b", "primera_b"),
@@ -33,7 +35,7 @@ def bajar(url, base):
         url = urllib.parse.urljoin(base, url)
         if not url.startswith("https://"):
             return None
-        pedido = urllib.request.Request(url, headers={"User-Agent": "agenda-bot/1.0"})
+        pedido = urllib.request.Request(url, headers={"User-Agent": "agenda-bot/1.0 (bot personal de Telegram)"})
         with urllib.request.urlopen(pedido, timeout=15) as r:
             return Image.open(io.BytesIO(r.read())).convert("RGBA")
     except Exception as error:
@@ -45,6 +47,17 @@ def pegar(flyer, imagen, x, y, ancho, alto):
     escala = min(ancho / imagen.width, alto / imagen.height)
     imagen = imagen.resize((max(1, round(imagen.width * escala)), max(1, round(imagen.height * escala))))
     flyer.alpha_composite(imagen, (x - imagen.width // 2, y - imagen.height // 2))
+
+
+def buscar_logo(nombre, logos, base):
+    propio = archivo_propio(nombre)
+    if propio:
+        return Image.open(propio).convert("RGBA")
+    for url in (url_wikipedia(nombre), logos.get(nombre.lower())):
+        imagen = bajar(url, base) if url else None
+        if imagen:
+            return imagen
+    return None
 
 
 def crear(fila_normalizada, celdas, logos, fecha, base):
@@ -69,16 +82,21 @@ def crear(fila_normalizada, celdas, logos, fecha, base):
         canales = []
 
     if canales:
-        texto = " ".join(t for t, _ in canales)
-        imagenes = [u for _, urls in canales for u in urls]
-        imagenes += [u for nombre, u in logos.items() if nombre in texto.lower() and u not in imagenes]
-        escribir(d, 540, 1400, "DÓNDE VERLO", 40, 960)
-        bajadas = [im for im in (bajar(u, base) for u in imagenes[:4]) if im]
-        for i, logo in enumerate(bajadas):
-            x = 540 + round((i - (len(bajadas) - 1) / 2) * 250)
-            d.rounded_rectangle((x - 115, 1460, x + 115, 1600), 20, fill="white")
-            pegar(flyer, logo, x, 1530, 200, 110)
-        escribir(d, 540, 1680, texto, 42, 960)
+        nombres = separar(" ".join(t for t, _ in canales))[:8]
+        escribir(d, 540, 1360, "DÓNDE VERLO", 40, 960)
+        filas = [nombres[i:i + 3] for i in range(0, len(nombres), 3)]  # hasta 3 por renglon
+        for f, grupo in enumerate(filas):
+            y = 1470 + f * 140
+            for i, nombre in enumerate(grupo):
+                x = 540 + round((i - (len(grupo) - 1) / 2) * 330)
+                if i:
+                    d.text((x - 165, y), "|", font=fuente(70), fill="white", anchor="mm")
+                logo = buscar_logo(nombre, logos, base)
+                if logo:
+                    d.rounded_rectangle((x - 135, y - 60, x + 135, y + 60), 20, fill="white")
+                    pegar(flyer, logo, x, y, 240, 90)
+                else:
+                    escribir(d, x, y, nombre, 40, 270)
 
     salida = io.BytesIO()
     flyer.convert("RGB").save(salida, "PNG")

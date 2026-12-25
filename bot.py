@@ -4,6 +4,7 @@ import json
 import os
 import re
 import threading
+import time
 import unicodedata
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -11,6 +12,7 @@ from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import flyer
+from canales import separar
 
 PAGINA = "https://www.futbolenvivoargentina.com/deporte"
 COMANDOS = {"/agenda": 0, "/manana": 1}  # dias a partir de hoy
@@ -144,6 +146,14 @@ def armar_mensajes(filas, limite=3800):
     return mensajes
 
 
+def mostrar(linea):
+    """Pone | entre los canales."""
+    partes = linea.split(" | ")
+    if len(partes) >= 5 and re.match(r"\d+\. ", linea):
+        partes[4:] = separar(" ".join(partes[4:]))
+    return " | ".join(partes)
+
+
 def filtrar(filas, dia):
     del_dia = [texto for fecha, texto in filas if fecha == dia]
     if not del_dia:
@@ -157,8 +167,16 @@ def filtrar(filas, dia):
 
 def obtener_agenda(chat_id, dias):
     pedido = urllib.request.Request(PAGINA, headers={"User-Agent": "agenda-bot/1.0"})
-    with urllib.request.urlopen(pedido, timeout=30) as r:
-        html = r.read().decode(r.headers.get_content_charset() or "utf-8", "replace")
+    for intento in range(1, 4):  # la pagina a veces tarda: hasta 3 intentos
+        try:
+            with urllib.request.urlopen(pedido, timeout=60) as r:
+                html = r.read().decode(r.headers.get_content_charset() or "utf-8", "replace")
+            break
+        except OSError as error:
+            print(f"Intento {intento} fallido:", error, flush=True)
+            if intento == 3 or getattr(error, "code", None) in (403, 429):
+                raise
+            time.sleep(5)
     dia = datetime.now(ARGENTINA).date() + timedelta(days=dias)
     lector = leer_pagina(html)
     lineas = filtrar(lector.filas, dia)
@@ -167,7 +185,7 @@ def obtener_agenda(chat_id, dias):
         texto = linea.split(". ", 1)[1]
         eventos.append((linea, texto, lector.detalle[(dia, texto)], lector.logos, dia))
     ultimas[chat_id] = eventos
-    return armar_mensajes(lineas)
+    return armar_mensajes([mostrar(l) for l in lineas])
 
 
 def elegir(chat_id, numero):
@@ -179,7 +197,7 @@ def elegir(chat_id, numero):
         telegram("sendMessage", chat_id=chat_id, text=f"Elegí un número del 1 al {len(eventos)}.")
         return
     linea, texto, celdas, logos, dia = eventos[numero - 1]
-    telegram("sendMessage", chat_id=chat_id, text="Armando el flyer:\n" + linea)
+    telegram("sendMessage", chat_id=chat_id, text="Armando el flyer:\n" + mostrar(linea))
     try:
         png = flyer.crear(sin_acentos(texto), celdas, logos, f"{dia:%d/%m}", PAGINA)
         enviar_imagen(chat_id, png)
