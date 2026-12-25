@@ -10,6 +10,8 @@ from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import flyer
+
 PAGINA = "https://www.futbolenvivoargentina.com/deporte"
 COMANDOS = {"/agenda": 0, "/manana": 1}  # dias a partir de hoy
 ARGENTINA = timezone(timedelta(hours=-3))
@@ -37,6 +39,9 @@ def interesa(fila):
     return any(re.search(rf"\b{re.escape(c)}\b", fila) for c in COMPETENCIAS)
 
 
+ultimas = {}  # por chat: eventos de la ultima lista enviada
+
+
 class LectorTablas(HTMLParser):
     """Convierte cada fila de las tablas de la pagina en una linea de texto."""
 
@@ -46,6 +51,10 @@ class LectorTablas(HTMLParser):
         self.en_fila = False
         self.ignorar = 0
         self.fecha = None  # ultima fecha vista en la pagina
+        self.imagenes = []  # imagenes de la celda actual
+        self.detalle = {}  # (fecha, fila) -> [(texto, imagenes)]
+        self.actual = []
+        self.logos = {}  # nombre (texto alternativo) -> imagen
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
@@ -56,9 +65,16 @@ class LectorTablas(HTMLParser):
             self.en_fila = True
         elif tag in ("td", "th"):
             self._cerrar_celda()
-        elif tag == "img" and self.en_fila:
+        elif tag == "img":
             nombre = (a.get("alt") or a.get("title") or "").strip()
-            if nombre:
+            origen = a.get("data-src") or a.get("src") or ""
+            if origen.startswith("data:"):
+                origen = ""
+            if nombre and origen:
+                self.logos.setdefault(nombre.lower(), origen)
+            if self.en_fila and origen:
+                self.imagenes.append(origen)
+            if self.en_fila and nombre:
                 self.texto.append(" " + nombre + " ")
         elif tag in ("li", "br", "div", "p") and self.en_fila:
             self.texto.append(" ")
@@ -85,23 +101,33 @@ class LectorTablas(HTMLParser):
         for palabra in "".join(self.texto).split():
             if not partes or partes[-1] != palabra:  # evita "ESPN ESPN" (logo + texto)
                 partes.append(palabra)
+        mitad = len(partes) // 2
+        if mitad and partes[:mitad] == partes[mitad:]:  # "River Plate River Plate"
+            partes = partes[:mitad]
         if partes:
             self.celdas.append(" ".join(partes))
-        self.texto = []
+            self.actual.append((" ".join(partes), self.imagenes))
+        self.texto, self.imagenes = [], []
 
     def _cerrar_fila(self):
         self._cerrar_celda()
         if self.celdas:
-            self.filas.append((self.fecha, " | ".join(self.celdas)))
-        self.celdas, self.en_fila = [], False
+            fila = (self.fecha, " | ".join(self.celdas))
+            self.filas.append(fila)
+            self.detalle[fila] = self.actual
+        self.celdas, self.actual, self.en_fila = [], [], False
 
 
-def leer_filas(html):
+def leer_pagina(html):
     lector = LectorTablas()
     lector.feed(html)
     lector.close()
     lector._cerrar_fila()
-    return lector.filas
+    return lector
+
+
+def leer_filas(html):
+    return leer_pagina(html).filas
 
 
 def armar_mensajes(filas, limite=3800):
@@ -125,15 +151,53 @@ def filtrar(filas, dia):
     elegidas = [texto for texto in del_dia if interesa(texto)]
     if not elegidas:
         return [f"El {dia:%d/%m} no hay eventos de tus competencias."]
-    return [f"AGENDA DEL {dia:%d/%m}"] + elegidas
+    numeradas = [f"{n}. {texto}" for n, texto in enumerate(elegidas, 1)]
+    return [f"AGENDA DEL {dia:%d/%m}"] + numeradas + ["Mandame el número del evento para el flyer."]
 
 
-def obtener_agenda(dias):
+def obtener_agenda(chat_id, dias):
     pedido = urllib.request.Request(PAGINA, headers={"User-Agent": "agenda-bot/1.0"})
     with urllib.request.urlopen(pedido, timeout=30) as r:
         html = r.read().decode(r.headers.get_content_charset() or "utf-8", "replace")
     dia = datetime.now(ARGENTINA).date() + timedelta(days=dias)
-    return armar_mensajes(filtrar(leer_filas(html), dia))
+    lector = leer_pagina(html)
+    lineas = filtrar(lector.filas, dia)
+    eventos = []
+    for linea in lineas[1:-1]:  # sin el titulo ni la instruccion final
+        texto = linea.split(". ", 1)[1]
+        eventos.append((linea, texto, lector.detalle[(dia, texto)], lector.logos, dia))
+    ultimas[chat_id] = eventos
+    return armar_mensajes(lineas)
+
+
+def elegir(chat_id, numero):
+    eventos = ultimas.get(chat_id)
+    if not eventos:
+        telegram("sendMessage", chat_id=chat_id, text="Primero pedime la lista con /agenda o /manana.")
+        return
+    if not 1 <= numero <= len(eventos):
+        telegram("sendMessage", chat_id=chat_id, text=f"Elegí un número del 1 al {len(eventos)}.")
+        return
+    linea, texto, celdas, logos, dia = eventos[numero - 1]
+    telegram("sendMessage", chat_id=chat_id, text="Armando el flyer:\n" + linea)
+    try:
+        png = flyer.crear(sin_acentos(texto), celdas, logos, f"{dia:%d/%m}", PAGINA)
+        enviar_imagen(chat_id, png)
+    except Exception as error:
+        print("Error al armar el flyer:", type(error).__name__, error, flush=True)
+        telegram("sendMessage", chat_id=chat_id, text="No pude armar el flyer. Revisá los registros de Render.")
+
+
+def enviar_imagen(chat_id, png):
+    """Se manda como documento para que Telegram no le baje la calidad."""
+    corte = "----flyer" + clave()[:16]
+    cuerpo = (f'--{corte}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{chat_id}\r\n'
+              f'--{corte}\r\nContent-Disposition: form-data; name="document"; filename="flyer.png"\r\n'
+              'Content-Type: image/png\r\n\r\n').encode() + png + f"\r\n--{corte}--\r\n".encode()
+    url = f"https://api.telegram.org/bot{os.environ['TELEGRAM_TOKEN']}/sendDocument"
+    pedido = urllib.request.Request(
+        url, cuerpo, {"Content-Type": f"multipart/form-data; boundary={corte}"})
+    urllib.request.urlopen(pedido, timeout=60).close()
 
 
 def telegram(metodo, **datos):
@@ -151,12 +215,15 @@ def clave():
 def responder(chat_id, texto):
     try:
         partes = texto.split()
+        if len(partes) == 1 and re.fullmatch(r"[0-9]{1,4}", partes[0]):
+            elegir(chat_id, int(partes[0]))
+            return
         comando = sin_acentos(partes[0].split("@")[0]) if partes else ""
         if comando not in COMANDOS:
             telegram("sendMessage", chat_id=chat_id, text="Mandame /agenda (hoy) o /manana")
             return
         try:
-            mensajes = obtener_agenda(COMANDOS[comando])
+            mensajes = obtener_agenda(chat_id, COMANDOS[comando])
         except Exception as error:
             print("Error al leer la pagina:", error, flush=True)
             mensajes = [f"No pude leer la página: {error}"]
