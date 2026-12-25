@@ -1,14 +1,40 @@
-"""Bot de Telegram: responde /agenda con la agenda deportiva. Solo usa Python estandar."""
+"""Bot de Telegram: responde /agenda (hoy) y /manana con la agenda deportiva. Solo usa Python estandar."""
 import hashlib
 import json
 import os
+import re
 import threading
+import unicodedata
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PAGINA = "https://www.futbolenvivoargentina.com/deporte"
-COMANDO = "/agenda"
+COMANDOS = {"/agenda": 0, "/manana": 1}  # dias a partir de hoy
+ARGENTINA = timezone(timedelta(hours=-3))
+
+# Competencias que se muestran (en minusculas y sin acentos)
+COMPETENCIAS = [
+    "primera nacional", "primera b", "copa libertadores", "copa sudamericana",
+    "copa argentina", "la liga ea sports", "premier league", "ligue 1",
+    "champions league", "mundial de clubes", "nba", "ufc", "mls", "boxeo",
+]
+# Torneos con nombre parecido que no se quieren
+EXCLUIR = (r"\b(afc|caf|concacaf|ofc) champions|champions league (femenina|elite|asia)|"
+           r"premier league (rusa|de |ucrania|escocia|egipto)|ligue 1 (de |argel|tunez)|nba g league")
+
+
+def sin_acentos(texto):
+    texto = unicodedata.normalize("NFD", texto.lower())
+    return "".join(c for c in texto if unicodedata.category(c) != "Mn")
+
+
+def interesa(fila):
+    fila = sin_acentos(fila)
+    if re.search(EXCLUIR, fila):
+        return False
+    return any(re.search(rf"\b{re.escape(c)}\b", fila) for c in COMPETENCIAS)
 
 
 class LectorTablas(HTMLParser):
@@ -19,6 +45,7 @@ class LectorTablas(HTMLParser):
         self.filas, self.celdas, self.texto = [], [], []
         self.en_fila = False
         self.ignorar = 0
+        self.fecha = None  # ultima fecha vista en la pagina
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
@@ -45,7 +72,12 @@ class LectorTablas(HTMLParser):
             self._cerrar_fila()
 
     def handle_data(self, data):
-        if self.en_fila and not self.ignorar:
+        if self.ignorar:
+            return
+        fecha = re.search(r"\b\d{1,2}/\d{1,2}/\d{4}\b", data)
+        if fecha:
+            self.fecha = datetime.strptime(fecha.group(), "%d/%m/%Y").date()
+        if self.en_fila:
             self.texto.append(data)
 
     def _cerrar_celda(self):
@@ -60,7 +92,7 @@ class LectorTablas(HTMLParser):
     def _cerrar_fila(self):
         self._cerrar_celda()
         if self.celdas:
-            self.filas.append(" | ".join(self.celdas))
+            self.filas.append((self.fecha, " | ".join(self.celdas)))
         self.celdas, self.en_fila = [], False
 
 
@@ -86,11 +118,22 @@ def armar_mensajes(filas, limite=3800):
     return mensajes
 
 
-def obtener_agenda():
+def filtrar(filas, dia):
+    del_dia = [texto for fecha, texto in filas if fecha == dia]
+    if not del_dia:
+        return [f"No encontré la agenda del {dia:%d/%m} en la página."]
+    elegidas = [texto for texto in del_dia if interesa(texto)]
+    if not elegidas:
+        return [f"El {dia:%d/%m} no hay eventos de tus competencias."]
+    return [f"AGENDA DEL {dia:%d/%m}"] + elegidas
+
+
+def obtener_agenda(dias):
     pedido = urllib.request.Request(PAGINA, headers={"User-Agent": "agenda-bot/1.0"})
     with urllib.request.urlopen(pedido, timeout=30) as r:
         html = r.read().decode(r.headers.get_content_charset() or "utf-8", "replace")
-    return armar_mensajes(leer_filas(html))
+    dia = datetime.now(ARGENTINA).date() + timedelta(days=dias)
+    return armar_mensajes(filtrar(leer_filas(html), dia))
 
 
 def telegram(metodo, **datos):
@@ -108,11 +151,12 @@ def clave():
 def responder(chat_id, texto):
     try:
         partes = texto.split()
-        if not partes or partes[0].split("@")[0].lower() != COMANDO:
-            telegram("sendMessage", chat_id=chat_id, text=f"Mandame {COMANDO}")
+        comando = sin_acentos(partes[0].split("@")[0]) if partes else ""
+        if comando not in COMANDOS:
+            telegram("sendMessage", chat_id=chat_id, text="Mandame /agenda (hoy) o /manana")
             return
         try:
-            mensajes = obtener_agenda() or ["No encontré eventos en la página."]
+            mensajes = obtener_agenda(COMANDOS[comando])
         except Exception as error:
             print("Error al leer la pagina:", error, flush=True)
             mensajes = [f"No pude leer la página: {error}"]
