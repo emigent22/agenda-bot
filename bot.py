@@ -12,6 +12,7 @@ from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import flyer
+import gemini
 import ia
 from canales import separar
 
@@ -189,7 +190,7 @@ def obtener_agenda(chat_id, dias):
     return armar_mensajes([mostrar(l) for l in lineas])
 
 
-def elegir(chat_id, numero, con_ia=False):
+def elegir(chat_id, numero, motor=None):
     eventos = ultimas.get(chat_id)
     if not eventos:
         telegram("sendMessage", chat_id=chat_id, text="Primero pedime la lista con /agenda o /manana.")
@@ -200,12 +201,12 @@ def elegir(chat_id, numero, con_ia=False):
     linea, texto, celdas, logos, dia = eventos[numero - 1]
     telegram("sendMessage", chat_id=chat_id, text="Armando el flyer:\n" + mostrar(linea))
     try:
-        armar = ia.generar if con_ia else flyer.crear
+        armar = {"/ia": ia.generar, "/gemini": gemini.generar}.get(motor, flyer.crear)
         png = armar(sin_acentos(texto), celdas, logos, f"{dia:%d/%m}", PAGINA)
         enviar_imagen(chat_id, png)
     except Exception as error:
         print("Error al armar el flyer:", type(error).__name__, error, flush=True)
-        telegram("sendMessage", chat_id=chat_id, text=f"No pude armar el flyer: {error}" if con_ia
+        telegram("sendMessage", chat_id=chat_id, text=f"No pude armar el flyer: {error}" if motor
                  else "No pude armar el flyer. Revisá los registros de Render.")
 
 
@@ -236,8 +237,8 @@ def clave():
 def responder(chat_id, texto):
     try:
         partes = texto.split()
-        if len(partes) == 2 and partes[0].lower() == "/ia" and re.fullmatch(r"[0-9]{1,4}", partes[1]):
-            elegir(chat_id, int(partes[1]), con_ia=True)
+        if len(partes) == 2 and partes[0].lower() in ("/ia", "/gemini") and re.fullmatch(r"[0-9]{1,4}", partes[1]):
+            elegir(chat_id, int(partes[1]), partes[0].lower())
             return
         if len(partes) == 1 and re.fullmatch(r"[0-9]{1,4}", partes[0]):
             elegir(chat_id, int(partes[0]))
