@@ -16,12 +16,16 @@ MODELO = "@cf/black-forest-labs/flux-2-klein-4b"
 
 
 def a_png(imagen, lado=500):
-    """Las imagenes de referencia tienen que medir menos de 512x512."""
+    """Referencias: menos de 512x512 y al menos 64x64 (se agrandan los escudos chicos)."""
     fondo = Image.new("RGB", imagen.size, "white")
     fondo.paste(imagen, mask=imagen.getchannel("A"))
-    fondo.thumbnail((lado, lado))
+    escala = lado / max(fondo.size)
+    fondo = fondo.resize((max(1, round(fondo.width * escala)), max(1, round(fondo.height * escala))),
+                         Image.LANCZOS)
+    lienzo = Image.new("RGB", (max(128, fondo.width), max(128, fondo.height)), "white")
+    lienzo.paste(fondo, ((lienzo.width - fondo.width) // 2, (lienzo.height - fondo.height) // 2))
     salida = io.BytesIO()
-    fondo.save(salida, "PNG")
+    lienzo.save(salida, "PNG")
     return salida.getvalue()
 
 
