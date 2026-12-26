@@ -5,7 +5,7 @@ import re
 import urllib.parse
 import urllib.request
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from canales import archivo_propio, separar, url_wikipedia
 
@@ -65,6 +65,7 @@ def crear(fila_normalizada, celdas, logos, fecha, base):
     archivo = next(a for palabra, a in FONDOS
                    if re.search(rf"\b{palabra}\b", fila_normalizada))
     flyer = Image.open(os.path.join(CARPETA, "fondos", archivo + ".png")).convert("RGBA")
+    flyer = ImageOps.fit(flyer, (1080, 1920))  # ajusta fondos de cualquier medida
     d = ImageDraw.Draw(flyer)
     escribir(d, 540, 470, f"{fecha}  -  {celdas[0][0]} hs", 56, 960)
 

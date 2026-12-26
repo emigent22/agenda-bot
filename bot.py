@@ -12,6 +12,7 @@ from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import flyer
+import ia
 from canales import separar
 
 PAGINA = "https://www.futbolenvivoargentina.com/deporte"
@@ -188,7 +189,7 @@ def obtener_agenda(chat_id, dias):
     return armar_mensajes([mostrar(l) for l in lineas])
 
 
-def elegir(chat_id, numero):
+def elegir(chat_id, numero, con_ia=False):
     eventos = ultimas.get(chat_id)
     if not eventos:
         telegram("sendMessage", chat_id=chat_id, text="Primero pedime la lista con /agenda o /manana.")
@@ -199,11 +200,13 @@ def elegir(chat_id, numero):
     linea, texto, celdas, logos, dia = eventos[numero - 1]
     telegram("sendMessage", chat_id=chat_id, text="Armando el flyer:\n" + mostrar(linea))
     try:
-        png = flyer.crear(sin_acentos(texto), celdas, logos, f"{dia:%d/%m}", PAGINA)
+        armar = ia.generar if con_ia else flyer.crear
+        png = armar(sin_acentos(texto), celdas, logos, f"{dia:%d/%m}", PAGINA)
         enviar_imagen(chat_id, png)
     except Exception as error:
         print("Error al armar el flyer:", type(error).__name__, error, flush=True)
-        telegram("sendMessage", chat_id=chat_id, text="No pude armar el flyer. Revisá los registros de Render.")
+        telegram("sendMessage", chat_id=chat_id, text=f"No pude armar el flyer: {error}" if con_ia
+                 else "No pude armar el flyer. Revisá los registros de Render.")
 
 
 def enviar_imagen(chat_id, png):
@@ -233,6 +236,9 @@ def clave():
 def responder(chat_id, texto):
     try:
         partes = texto.split()
+        if len(partes) == 2 and partes[0].lower() == "/ia" and re.fullmatch(r"[0-9]{1,4}", partes[1]):
+            elegir(chat_id, int(partes[1]), con_ia=True)
+            return
         if len(partes) == 1 and re.fullmatch(r"[0-9]{1,4}", partes[0]):
             elegir(chat_id, int(partes[0]))
             return
