@@ -283,3 +283,11 @@ if __name__ == "__main__":
     telegram("setWebhook", url=os.environ["RENDER_EXTERNAL_URL"], secret_token=clave())
     print("Bot funcionando", flush=True)
     servidor.serve_forever()
+    from playwright.sync_api import sync_playwright
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page()
+    page.goto("https://example.com")
+    print(page.title())
+    browser.close()
