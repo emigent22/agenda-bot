@@ -1,4 +1,8 @@
-"""Bot de Telegram: responde /agenda (hoy) y /manana con la agenda deportiva. Solo usa Python estandar."""
+"""Bot de Telegram: responde /agenda (hoy) y /manana con la agenda deportiva.
+Usa Cloudflare Workers AI para generar la imagen (con respaldo local en flyer.py).
+Solo usa librerias estandar de Python.
+"""
+import base64
 import hashlib
 import json
 import os
@@ -6,6 +10,7 @@ import re
 import threading
 import time
 import unicodedata
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
@@ -18,6 +23,8 @@ PAGINA = "https://www.futbolenvivoargentina.com/deporte"
 COMANDOS = {"/agenda": 0, "/manana": 1}  # dias a partir de hoy
 ARGENTINA = timezone(timedelta(hours=-3))
 
+CF_DEFAULT_MODEL = "@cf/black-forest-labs/flux-1-schnell"
+
 # Competencias que se muestran (en minusculas y sin acentos)
 COMPETENCIAS = [
     "primera nacional", "primera b", "copa libertadores", "copa sudamericana",
@@ -25,8 +32,10 @@ COMPETENCIAS = [
     "champions league", "mundial de clubes", "nba", "ufc", "mls", "boxeo",
 ]
 # Torneos con nombre parecido que no se quieren
-EXCLUIR = (r"\b(afc|caf|concacaf|ofc) champions|champions league (femenina|elite|asia)|"
-           r"premier league (rusa|de |ucrania|escocia|egipto)|ligue 1 (de |argel|tunez)|nba g league")
+EXCLUIR = (
+    r"\b(afc|caf|concacaf|ofc) champions|champions league (femenina|elite|asia)|"
+    r"premier league (rusa|de |ucrania|escocia|egipto)|ligue 1 (de |argel|tunez)|nba g league"
+)
 
 
 def sin_acentos(texto):
@@ -181,11 +190,74 @@ def obtener_agenda(chat_id, dias):
     lector = leer_pagina(html)
     lineas = filtrar(lector.filas, dia)
     eventos = []
-    for linea in lineas[1:-1]:  # sin el titulo ni la instruccion final
-        texto = linea.split(". ", 1)[1]
-        eventos.append((linea, texto, lector.detalle[(dia, texto)], lector.logos, dia))
+    if len(lineas) > 2:
+        for linea in lineas[1:-1]:  # sin el titulo ni la instruccion final
+            if ". " in linea:
+                texto = linea.split(". ", 1)[1]
+                eventos.append((linea, texto, lector.detalle.get((dia, texto), []), lector.logos, dia))
     ultimas[chat_id] = eventos
     return armar_mensajes([mostrar(l) for l in lineas])
+
+
+def generar_imagen_cloudflare(prompt, steps=4):
+    """Genera una imagen con Cloudflare Workers AI y devuelve los bytes."""
+    account_id = os.environ.get("CF_ACCOUNT_ID", "").strip()
+    api_token = os.environ.get("CF_API_TOKEN", "").strip()
+    model = os.environ.get("CF_IMAGE_MODEL", CF_DEFAULT_MODEL).strip()
+
+    if not account_id or not api_token:
+        raise RuntimeError("Faltan CF_ACCOUNT_ID o CF_API_TOKEN en las variables de entorno")
+
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"
+    payload = json.dumps({
+        "prompt": prompt,
+        "steps": max(1, min(int(steps), 8)),
+    }).encode("utf-8")
+
+    pedido = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {api_token}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(pedido, timeout=120) as r:
+            content_type = (r.headers.get("Content-Type") or "").lower()
+            raw = r.read()
+    except urllib.error.HTTPError as e:
+        detalle = e.read().decode("utf-8", "replace")
+        raise RuntimeError(f"Cloudflare HTTP {e.code}: {detalle[:300]}") from e
+
+    if "application/json" in content_type:
+        data = json.loads(raw.decode("utf-8", "replace"))
+        if not data.get("success", True):
+            raise RuntimeError(f"Cloudflare AI error: {data.get('errors')}")
+        result = data.get("result") or {}
+        b64_img = result.get("image")
+        if not b64_img:
+            raise RuntimeError("La respuesta JSON de Cloudflare no trajo 'result.image'")
+        return base64.b64decode(b64_img)
+
+    return raw
+
+
+def armar_prompt_cloudflare(texto, dia):
+    """Construye un prompt visual libre de texto para evitar letras deformadas."""
+    t = sin_acentos(texto)
+    if "nba" in t:
+        escena = "dramatic basketball arena at night, glowing court reflections, spotlights"
+    elif "ufc" in t or "boxeo" in t:
+        escena = "dramatic boxing and mma arena octagon at night, smoke and bright spotlights"
+    else:
+        escena = "dramatic football stadium at night, stadium floodlights, glowing pitch"
+    return (
+        f"{escena}, sports broadcast flyer background, dark vignette, epic lighting, "
+        "high contrast, vertical poster composition, no text, no logos, no watermarks"
+    )
 
 
 def elegir(chat_id, numero):
@@ -196,32 +268,50 @@ def elegir(chat_id, numero):
     if not 1 <= numero <= len(eventos):
         telegram("sendMessage", chat_id=chat_id, text=f"Elegí un número del 1 al {len(eventos)}.")
         return
+
     linea, texto, celdas, logos, dia = eventos[numero - 1]
-    telegram("sendMessage", chat_id=chat_id, text="Armando el flyer:\n" + mostrar(linea))
+    telegram("sendMessage", chat_id=chat_id, text="Armando el flyer:
+" + mostrar(linea))
+
+    # 1) Intento con Cloudflare Workers AI
+    try:
+        prompt = armar_prompt_cloudflare(texto, dia)
+        img_cf = generar_imagen_cloudflare(prompt)
+        enviar_imagen(chat_id, img_cf, filename="flyer_cloudflare.png")
+        return
+    except Exception as error:
+        print("Cloudflare AI falló, uso flyer local:", type(error).__name__, error, flush=True)
+
+    # 2) Respaldo local con flyer.py
     try:
         png = flyer.crear(sin_acentos(texto), celdas, logos, f"{dia:%d/%m}", PAGINA)
-        enviar_imagen(chat_id, png)
+        enviar_imagen(chat_id, png, filename="flyer.png")
     except Exception as error:
-        print("Error al armar el flyer:", type(error).__name__, error, flush=True)
+        print("Error al armar el flyer local:", type(error).__name__, error, flush=True)
         telegram("sendMessage", chat_id=chat_id, text="No pude armar el flyer. Revisá los registros de Render.")
 
 
-def enviar_imagen(chat_id, png):
+def enviar_imagen(chat_id, img_bytes, filename="flyer.png"):
     """Se manda como documento para que Telegram no le baje la calidad."""
     corte = "----flyer" + clave()[:16]
-    cuerpo = (f'--{corte}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{chat_id}\r\n'
-              f'--{corte}\r\nContent-Disposition: form-data; name="document"; filename="flyer.png"\r\n'
-              'Content-Type: image/png\r\n\r\n').encode() + png + f"\r\n--{corte}--\r\n".encode()
+    cuerpo = (
+        f'--{corte}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{chat_id}\r\n'
+        f'--{corte}\r\nContent-Disposition: form-data; name="document"; filename="{filename}"\r\n'
+        "Content-Type: image/png\r\n\r\n"
+    ).encode() + img_bytes + f"\r\n--{corte}--\r\n".encode()
     url = f"https://api.telegram.org/bot{os.environ['TELEGRAM_TOKEN']}/sendDocument"
     pedido = urllib.request.Request(
-        url, cuerpo, {"Content-Type": f"multipart/form-data; boundary={corte}"})
-    urllib.request.urlopen(pedido, timeout=60).close()
+        url, cuerpo, {"Content-Type": f"multipart/form-data; boundary={corte}"}
+    )
+    with urllib.request.urlopen(pedido, timeout=60) as r:
+        r.read()
 
 
 def telegram(metodo, **datos):
     url = f"https://api.telegram.org/bot{os.environ['TELEGRAM_TOKEN']}/{metodo}"
     pedido = urllib.request.Request(
-        url, json.dumps(datos).encode(), {"Content-Type": "application/json"})
+        url, json.dumps(datos).encode(), {"Content-Type": "application/json"}
+    )
     with urllib.request.urlopen(pedido, timeout=30) as r:
         return json.load(r)
 
@@ -268,8 +358,9 @@ class Servidor(BaseHTTPRequestHandler):
         self._ok()
         mensaje = json.loads(cuerpo).get("message") or {}
         if mensaje.get("text"):
-            threading.Thread(target=responder,
-                             args=(mensaje["chat"]["id"], mensaje["text"])).start()
+            threading.Thread(
+                target=responder, args=(mensaje["chat"]["id"], mensaje["text"])
+            ).start()
 
     def _ok(self):
         self.send_response(200)
@@ -281,13 +372,5 @@ if __name__ == "__main__":
     servidor = ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", 10000))), Servidor)
     # Le avisa a Telegram donde mandar los mensajes (Render define RENDER_EXTERNAL_URL)
     telegram("setWebhook", url=os.environ["RENDER_EXTERNAL_URL"], secret_token=clave())
-    print("Bot funcionando", flush=True)
+    print("Bot funcionando (Cloudflare Workers AI + respaldo flyer.py)", flush=True)
     servidor.serve_forever()
-    from playwright.sync_api import sync_playwright
-
-with sync_playwright() as p:
-    browser = p.chromium.launch(headless=True)
-    page = browser.new_page()
-    page.goto("https://example.com")
-    print(page.title())
-    browser.close()
