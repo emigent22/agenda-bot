@@ -1,5 +1,5 @@
 """Bot de Telegram: responde /agenda (hoy) y /manana con la agenda deportiva.
-Usa Cloudflare Workers AI para generar la imagen (con respaldo local en flyer.py).
+Usa Cloudflare Workers AI para generar el flyer completo (con respaldo local en flyer.py).
 Solo usa librerias estandar de Python.
 """
 import base64
@@ -199,7 +199,7 @@ def obtener_agenda(chat_id, dias):
     return armar_mensajes([mostrar(l) for l in lineas])
 
 
-def generar_imagen_cloudflare(prompt, steps=4):
+def generar_imagen_cloudflare(prompt, steps=8):
     """Genera una imagen con Cloudflare Workers AI y devuelve los bytes."""
     account_id = os.environ.get("CF_ACCOUNT_ID", "").strip()
     api_token = os.environ.get("CF_API_TOKEN", "").strip()
@@ -246,7 +246,14 @@ def generar_imagen_cloudflare(prompt, steps=4):
 
 
 def armar_prompt_cloudflare(texto, dia):
-    """Construye un prompt visual libre de texto para evitar letras deformadas."""
+    """Genera el prompt para que Cloudflare cree el flyer completo con texto incluido."""
+    partes = [p.strip() for p in texto.split(" | ") if p.strip()]
+    hora = partes[0] if len(partes) > 0 else ""
+    competencia = partes[1] if len(partes) > 1 else ""
+    local = partes[2] if len(partes) > 2 else texto
+    visitante = partes[3] if len(partes) > 3 else ""
+    canales = " | ".join(partes[4:]) if len(partes) > 4 else ""
+
     t = sin_acentos(texto)
     if "nba" in t:
         escena = "dramatic basketball arena at night, glowing court reflections, spotlights"
@@ -254,9 +261,18 @@ def armar_prompt_cloudflare(texto, dia):
         escena = "dramatic boxing and mma arena octagon at night, smoke and bright spotlights"
     else:
         escena = "dramatic football stadium at night, stadium floodlights, glowing pitch"
+
+    vs_text = f'"{local.upper()}" VS "{visitante.upper()}"' if visitante else f'"{local.upper()}"'
+
     return (
-        f"{escena}, sports broadcast flyer background, dark vignette, epic lighting, "
-        "high contrast, vertical poster composition, no text, no logos, no watermarks"
+        f"Professional vertical sports broadcast flyer poster. Background: {escena}, "
+        "dark dramatic lighting, high contrast, vibrant gold and white accents. "
+        "Include bold, clean, clearly legible centered typography with exact text: "
+        f'Top header: "{dia:%d/%m} - {hora}". '
+        f'Subtitle: "{competencia.upper()}". '
+        f"Main title: {vs_text}. "
+        f'Bottom badge: "{canales}". '
+        "Modern graphic design layout, sharp focus, no watermarks, no random extra words."
     )
 
 
@@ -272,10 +288,10 @@ def elegir(chat_id, numero):
     linea, texto, celdas, logos, dia = eventos[numero - 1]
     telegram("sendMessage", chat_id=chat_id, text="Armando el flyer:\n" + mostrar(linea))
 
-    # 1) Intento con Cloudflare Workers AI
+    # 1) Intento con Cloudflare Workers AI (flyer completo con texto)
     try:
         prompt = armar_prompt_cloudflare(texto, dia)
-        img_cf = generar_imagen_cloudflare(prompt)
+        img_cf = generar_imagen_cloudflare(prompt, steps=8)
         enviar_imagen(chat_id, img_cf, filename="flyer_cloudflare.png")
         return
     except Exception as error:
@@ -294,8 +310,8 @@ def enviar_imagen(chat_id, img_bytes, filename="flyer.png"):
     """Se manda como documento para que Telegram no le baje la calidad."""
     corte = "----flyer" + clave()[:16]
     cuerpo = (
-        f'--{corte}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{chat_id}\r\n'
-        f'--{corte}\r\nContent-Disposition: form-data; name="document"; filename="{filename}"\r\n'
+        f"--{corte}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n"
+        f"--{corte}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{filename}\"\r\n"
         "Content-Type: image/png\r\n\r\n"
     ).encode() + img_bytes + f"\r\n--{corte}--\r\n".encode()
     url = f"https://api.telegram.org/bot{os.environ['TELEGRAM_TOKEN']}/sendDocument"
