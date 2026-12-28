@@ -270,8 +270,7 @@ def elegir(chat_id, numero):
         return
 
     linea, texto, celdas, logos, dia = eventos[numero - 1]
-    telegram("sendMessage", chat_id=chat_id, text="Armando el flyer:
-" + mostrar(linea))
+    telegram("sendMessage", chat_id=chat_id, text="Armando el flyer:\n" + mostrar(linea))
 
     # 1) Intento con Cloudflare Workers AI
     try:
